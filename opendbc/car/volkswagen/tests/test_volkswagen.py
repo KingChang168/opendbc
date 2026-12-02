@@ -109,6 +109,52 @@ class TestVolkswagenStandstillSignals(unittest.TestCase):
       self.assertEqual(ci.CS.esp_standstill, bool(standstill))
 
 
+class TestVolkswagenDoorSource(unittest.TestCase):
+  def setUp(self):
+    self.ci, self.packer = TestVolkswagenStandstillSignals.make_interface(CAR.VOLKSWAGEN_CADDY_MK5)
+    self.parser = self.ci.can_parsers[Bus.pt]
+    # Isolate the door messages from the unrelated periodic vehicle frames.
+    self.parser = CANParser(self.parser.dbc_name, [("Gateway_72", 10), ("ZV_02", float("nan"))], self.parser.bus)
+    self.nanos = 1_000_000_000
+
+  def cycle(self, alt=None, gateway_door=False, zv02_door=None):
+    self.nanos += 10_000_000
+    msgs = []
+    if alt is not None:
+      msgs.append(self.packer.make_can_msg("Gateway_72", self.parser.bus, {"ZV_02_alt": alt, "ZV_FT_offen": gateway_door}))
+    if zv02_door is not None:
+      msgs.append(self.packer.make_can_msg("ZV_02", self.parser.bus, {"ZV_FT_offen": zv02_door}))
+    self.parser.update([(self.nanos, msgs)])
+    return self.ci.CS.update_door_status_meb(self.parser), self.parser.can_valid
+
+  def test_single_alternate_selector_frame_does_not_invalidate_can(self):
+    self.assertEqual(self.cycle(alt=False), (False, True))
+    self.assertEqual(self.cycle(alt=True), (False, True))
+    for _ in range(9):
+      self.assertEqual(self.cycle(), (False, True))
+    self.assertEqual(self.cycle(alt=False, gateway_door=True), (True, True))
+    self.assertEqual(self.cycle(alt=False), (False, True))
+
+  def test_confirmed_alternate_source_opens_door_and_times_out(self):
+    self.assertEqual(self.cycle(alt=False), (False, True))
+    self.assertEqual(self.cycle(alt=True, zv02_door=True), (True, True))
+    self.assertEqual(self.cycle(alt=True, zv02_door=True), (True, True))
+    self.assertEqual(self.cycle(alt=True, zv02_door=False), (False, True))
+    self.nanos += 11_000_000_000
+    for _ in range(5):
+      door, valid = self.cycle(alt=True)
+    self.assertFalse(valid)
+    self.assertEqual(self.cycle(alt=False, gateway_door=True), (True, False))
+    self.assertEqual(self.cycle(alt=False, gateway_door=True), (True, True))
+
+  def test_gateway_liveness_remains_required(self):
+    self.assertEqual(self.cycle(alt=False), (False, True))
+    self.nanos += 2_000_000_000
+    for _ in range(5):
+      door, valid = self.cycle(zv02_door=False)
+    self.assertFalse(valid)
+
+
 class TestVolkswagenPlatformConfigs(unittest.TestCase):
   def test_caddy_fwd_camera_radar(self):
     assert CAR.VOLKSWAGEN_CADDY_MK5.config.flags & VolkswagenFlags.FWD_CAMERA_RADAR
