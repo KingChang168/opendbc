@@ -1,4 +1,5 @@
 from collections import deque
+from math import nan
 
 from opendbc.can import CANParser
 from opendbc.car import Bus, structs
@@ -37,6 +38,33 @@ class CarState(CarStateBase, MadsCarState):
     self.hca_status_fluct_counter = 0
     self.hca_status_fluctuation_frames = deque()
     self.travel_assist_available = False
+    self.use_zv02_doors = False
+    self.door_source_transition_frames = 0
+
+  def update_door_status_meb(self, pt_cp: CANParser) -> bool:
+    # Count distinct Gateway_72 frames, not control-loop iterations reading
+    # the same sample. A one-frame selector glitch must not require ZV_02.
+    for alt in pt_cp.vl_all["Gateway_72"]["ZV_02_alt"]:
+      if bool(alt) == self.use_zv02_doors:
+        self.door_source_transition_frames = 0
+      else:
+        self.door_source_transition_frames += 1
+        if self.door_source_transition_frames >= 2:
+          self.use_zv02_doors = bool(alt)
+          self.door_source_transition_frames = 0
+
+    zv02 = pt_cp.message_states[pt_cp.dbc.name_to_msg["ZV_02"].address]
+    zv02.ignore_alive = not self.use_zv02_doors
+    door_signals = ("ZV_FT_offen", "ZV_BT_offen", "ZV_HFS_offen", "ZV_HBFS_offen", "ZV_HD_offen")
+    source = "ZV_02" if self.use_zv02_doors else "Gateway_72"
+    if any(pt_cp.vl[source][signal] for signal in door_signals):
+      return True
+    # During a transition an already-received open-door indication from the
+    # requested source can still block engagement.
+    if self.door_source_transition_frames:
+      pending = "Gateway_72" if self.use_zv02_doors else "ZV_02"
+      return bool(pt_cp.ts_nanos[pending]["ZV_FT_offen"]) and any(pt_cp.vl[pending][signal] for signal in door_signals)
+    return False
 
   def update_button_enable(self, buttonEvents: list[structs.CarState.ButtonEvent]):
     if not self.CP.pcmCruise:
@@ -314,12 +342,7 @@ class CarState(CarStateBase, MadsCarState):
     #ret.parkingBrake = pt_cp.vl["Gateway_73"]["EPB_Status"] in (1, 4) # this signal is not working for newer models
 
     # Update door and trunk/hatch lid open status.
-    doors = pt_cp.vl["ZV_02"] if bool(pt_cp.vl["Gateway_72"]["ZV_02_alt"]) else pt_cp.vl["Gateway_72"]
-    ret.doorOpen = any([doors["ZV_FT_offen"],
-                        doors["ZV_BT_offen"],
-                        doors["ZV_HFS_offen"],
-                        doors["ZV_HBFS_offen"],
-                        doors["ZV_HD_offen"]])
+    ret.doorOpen = self.update_door_status_meb(pt_cp)
 
     # Update seatbelt fastened status.
     ret.seatbeltUnlatched = pt_cp.vl["Airbag_02"]["AB_Gurtschloss_FA"] != 3
@@ -609,6 +632,8 @@ class CarState(CarStateBase, MadsCarState):
   @staticmethod
   def get_can_parsers_meb(CP):
     pt_messages = [
+      ("Gateway_72", 0),
+      ("ZV_02", nan),  # Required only after the alternate door source is confirmed.
       # frequency changes too much for the CANParser to figure out
       ("Blinkmodi_02", 1),  # From J519 BCM (sent at 1Hz when no lights active, 50Hz when active)
       ("SMLS_01", 1),       # From Stalk Controls
